@@ -11,323 +11,575 @@ using System.Windows.Forms;
 internal static class Program
 {
     [STAThread]
-    static void Main()
+    private static void Main()
     {
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());
     }
 }
 
-internal sealed class WindowItem
+internal sealed class CapturedWindow
 {
     public IntPtr Handle { get; init; }
+    public IntPtr OriginalParent { get; init; }
+    public IntPtr OriginalStyle { get; init; }
+    public IntPtr OriginalExStyle { get; init; }
+    public Rectangle OriginalBounds { get; init; }
     public string Title { get; init; } = "";
     public string ProcessName { get; init; } = "";
-    public int X { get; init; }
-    public int Y { get; init; }
-    public int Width { get; init; }
-    public int Height { get; init; }
+    public Panel Card { get; init; } = null!;
+    public Panel Host { get; init; } = null!;
+    public Label CoordinateLabel { get; init; } = null!;
+    public TextBox XBox { get; init; } = null!;
+    public TextBox YBox { get; init; } = null!;
+    public NumericUpDown FrequencySeconds { get; init; } = null!;
+    public Label CountdownLabel { get; init; } = null!;
+    public DateTime NextReminder { get; set; }
 }
 
 public sealed class MainForm : Form
 {
-    private readonly ListView windowList = new();
-    private readonly TextBox xBox = new();
-    private readonly TextBox yBox = new();
-    private readonly TextBox widthBox = new();
-    private readonly TextBox heightBox = new();
+    private const int WH_MOUSE_LL = 14;
+    private const int WM_LBUTTONDOWN = 0x0201;
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const int GWL_STYLE = -16;
+    private const int GWL_EXSTYLE = -20;
+    private const long WS_CHILD = 0x40000000L;
+    private const long WS_POPUP = unchecked((long)0x80000000);
+    private const long WS_CAPTION = 0x00C00000L;
+    private const long WS_THICKFRAME = 0x00040000L;
+    private const long WS_MINIMIZEBOX = 0x00020000L;
+    private const long WS_MAXIMIZEBOX = 0x00010000L;
+    private const long WS_SYSMENU = 0x00080000L;
+    private const long WS_EX_APPWINDOW = 0x00040000L;
+    private const long WS_EX_WINDOWEDGE = 0x00000100L;
+    private const int SW_RESTORE = 9;
+    private const int GA_ROOT = 2;
+
+    private readonly FlowLayoutPanel windowArea = new();
     private readonly ListBox scriptList = new();
     private readonly TextBox scriptPreview = new();
-    private readonly Label status = new();
-    private readonly System.Windows.Forms.Timer refreshTimer = new();
-    private readonly Dictionary<IntPtr, WindowItem> currentWindows = new();
+    private readonly Label statusLabel = new();
+    private readonly Label logLabel = new();
+    private readonly System.Windows.Forms.Timer coordinateTimer = new();
+    private readonly System.Windows.Forms.Timer frequencyTimer = new();
+    private readonly List<CapturedWindow> captured = new();
     private readonly List<string> scripts = new();
-    private bool refreshing;
+    private LowLevelMouseProc? mouseHookCallback;
+    private IntPtr mouseHook = IntPtr.Zero;
+    private bool capturePending;
+    private bool started;
+    private bool paused;
 
     public MainForm()
     {
-        Text = "多窗口管理器 - 真实窗口抓取与 XY 坐标控制";
+        Text = "多窗口管理器";
         StartPosition = FormStartPosition.CenterScreen;
-        Size = new Size(1200, 760);
-        MinimumSize = new Size(950, 600);
+        Size = new Size(1360, 850);
+        MinimumSize = new Size(1050, 650);
         Font = new Font("Microsoft YaHei UI", 9F);
 
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 48, Padding = new Padding(8, 7, 4, 2), WrapContents = false };
-        var scanButton = MakeButton("扫描 / 刷新窗口", 125);
-        scanButton.Click += (_, _) => ScanWindows();
-        var arrangeButton = MakeButton("网格排列", 90);
-        arrangeButton.Click += (_, _) => ArrangeSelectedOrAll();
-        var activateButton = MakeButton("激活窗口", 85);
-        activateButton.Click += (_, _) => ActivateSelected();
-        var importButton = MakeButton("导入 TXT", 85);
+        var toolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 48,
+            Padding = new Padding(8, 7, 4, 2),
+            WrapContents = false
+        };
+        var grabButton = MakeButton("抓取窗口", 105);
+        grabButton.Click += (_, _) => BeginCapture();
+        var startButton = MakeButton("开始", 75);
+        startButton.Click += (_, _) => StartWork();
+        var pauseButton = MakeButton("暂停", 75);
+        pauseButton.Click += (_, _) => PauseWork();
+        var stopButton = MakeButton("停止", 75);
+        stopButton.Click += (_, _) => StopWork();
+        var importButton = MakeButton("导入 TXT", 90);
         importButton.Click += (_, _) => ImportScripts();
-        toolbar.Controls.AddRange(new Control[] { scanButton, arrangeButton, activateButton, importButton });
+        var detachButton = MakeButton("释放全部窗口", 110);
+        detachButton.Click += (_, _) => DetachAll();
+        toolbar.Controls.AddRange(new Control[] { grabButton, startButton, pauseButton, stopButton, importButton, detachButton });
 
-        var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterDistance = 850, FixedPanel = FixedPanel.Panel2 };
+        var split = new SplitContainer
+        {
+            Dock = DockStyle.Fill,
+            Orientation = Orientation.Vertical,
+            SplitterDistance = 1030,
+            FixedPanel = FixedPanel.Panel2
+        };
         split.Panel1.Padding = new Padding(8);
         split.Panel2.Padding = new Padding(8);
 
-        var windowHeading = new Label { Text = "电脑中已打开的真实窗口（双击可激活）", Dock = DockStyle.Top, Height = 28, Font = new Font(Font, FontStyle.Bold) };
-        ConfigureWindowList();
-        var windowPanel = new Panel { Dock = DockStyle.Fill };
-        windowPanel.Controls.Add(windowList);
-        windowPanel.Controls.Add(windowHeading);
-        windowList.Dock = DockStyle.Fill;
-        split.Panel1.Controls.Add(windowPanel);
+        var heading = new Label
+        {
+            Text = "已抓取的真实窗口（点击“抓取窗口”后，再点击桌面上的目标窗口）",
+            Dock = DockStyle.Top,
+            Height = 30,
+            Font = new Font(Font, FontStyle.Bold)
+        };
+        windowArea.Dock = DockStyle.Fill;
+        windowArea.AutoScroll = true;
+        windowArea.WrapContents = true;
+        windowArea.FlowDirection = FlowDirection.LeftToRight;
+        windowArea.Padding = new Padding(4);
+        split.Panel1.Controls.Add(windowArea);
+        split.Panel1.Controls.Add(heading);
 
         var right = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
-        right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 155));
-        right.Controls.Add(BuildCoordinatePanel(), 0, 0);
-        right.Controls.Add(BuildScriptPanel(), 0, 1);
-        right.Controls.Add(BuildPreviewPanel(), 0, 2);
-        split.Panel2.Controls.Add(right);
-
-        status.Dock = DockStyle.Bottom;
-        status.Height = 26;
-        status.TextAlign = ContentAlignment.MiddleLeft;
-        status.Padding = new Padding(8, 0, 0, 0);
-        status.Text = "就绪。点击“扫描 / 刷新窗口”抓取桌面真实窗口。";
-
-        Controls.Add(split);
-        Controls.Add(status);
-        Controls.Add(toolbar);
-
-        windowList.SelectedIndexChanged += (_, _) => LoadSelectedCoordinates();
-        windowList.DoubleClick += (_, _) => ActivateSelected();
-        refreshTimer.Interval = 1800;
-        refreshTimer.Tick += (_, _) => ScanWindows(quiet: true);
-        Shown += (_, _) => ScanWindows();
-        FormClosed += (_, _) => refreshTimer.Dispose();
-        refreshTimer.Start();
-    }
-
-    private static Button MakeButton(string text, int width) => new() { Text = text, Width = width, Height = 30, Margin = new Padding(3) };
-
-    private void ConfigureWindowList()
-    {
-        windowList.View = View.Details;
-        windowList.FullRowSelect = true;
-        windowList.GridLines = true;
-        windowList.HideSelection = false;
-        windowList.MultiSelect = true;
-        windowList.Columns.Add("窗口标题", 300);
-        windowList.Columns.Add("进程", 130);
-        windowList.Columns.Add("X", 65);
-        windowList.Columns.Add("Y", 65);
-        windowList.Columns.Add("宽", 65);
-        windowList.Columns.Add("高", 65);
-        windowList.Columns.Add("窗口句柄", 145);
-    }
-
-    private Control BuildCoordinatePanel()
-    {
-        var group = new GroupBox { Text = "选中窗口的位置与尺寸（桌面像素）", Dock = DockStyle.Fill, Padding = new Padding(8) };
-        var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 3 };
-        for (int i = 0; i < 4; i++) table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
-        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        AddField(table, "X", xBox, 0); AddField(table, "Y", yBox, 1); AddField(table, "宽度", widthBox, 2); AddField(table, "高度", heightBox, 3);
-        var apply = MakeButton("应用坐标 / 尺寸", 145);
-        apply.Click += (_, _) => ApplyCoordinates();
-        var row = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
-        row.Controls.Add(apply);
-        var hint = new Label { Text = "选择左侧窗口后修改；多选时可批量移动。", AutoSize = true, Padding = new Padding(4, 8, 0, 0) };
-        row.Controls.Add(hint);
-        table.Controls.Add(row, 0, 2); table.SetColumnSpan(row, 4);
-        group.Controls.Add(table);
-        return group;
-    }
-
-    private static void AddField(TableLayoutPanel table, string label, TextBox box, int column)
-    {
-        table.Controls.Add(new Label { Text = label, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, column, 0);
-        box.Dock = DockStyle.Fill;
-        table.Controls.Add(box, column, 1);
-    }
-
-    private Control BuildScriptPanel()
-    {
-        var group = new GroupBox { Text = "话术列表", Dock = DockStyle.Fill, Padding = new Padding(6) };
+        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+        right.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        right.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+        var scriptHeading = new Label { Text = "话术列表（紧凑）", Dock = DockStyle.Fill, Font = new Font(Font, FontStyle.Bold) };
         scriptList.Dock = DockStyle.Fill;
         scriptList.IntegralHeight = false;
         scriptList.SelectedIndexChanged += (_, _) =>
         {
-            int i = scriptList.SelectedIndex;
-            if (i >= 0 && i < scripts.Count) scriptPreview.Text = scripts[i];
+            int index = scriptList.SelectedIndex;
+            if (index >= 0 && index < scripts.Count) scriptPreview.Text = scripts[index];
         };
-        group.Controls.Add(scriptList);
-        return group;
-    }
-
-    private Control BuildPreviewPanel()
-    {
-        var group = new GroupBox { Text = "话术预览 / 复制", Dock = DockStyle.Fill, Padding = new Padding(6) };
+        var previewGroup = new GroupBox { Text = "话术预览 / 复制", Dock = DockStyle.Fill, Padding = new Padding(6) };
         scriptPreview.Dock = DockStyle.Fill;
         scriptPreview.Multiline = true;
         scriptPreview.ReadOnly = true;
         scriptPreview.ScrollBars = ScrollBars.Vertical;
-        var copy = MakeButton("复制话术", 90);
-        copy.Click += (_, _) =>
+        var copyButton = MakeButton("复制话术", 90);
+        copyButton.Click += (_, _) =>
         {
-            if (!string.IsNullOrEmpty(scriptPreview.Text)) { Clipboard.SetText(scriptPreview.Text); status.Text = "话术已复制，可手动粘贴发送。"; }
-        };
-        var panel = new Panel { Dock = DockStyle.Fill };
-        panel.Controls.Add(scriptPreview);
-        var bottom = new Panel { Dock = DockStyle.Bottom, Height = 34 };
-        bottom.Controls.Add(copy);
-        panel.Controls.Add(bottom);
-        group.Controls.Add(panel);
-        return group;
-    }
-
-    private void ScanWindows(bool quiet = false)
-    {
-        if (IsDisposed || refreshing) return;
-        refreshing = true;
-        try
-        {
-            var found = new List<WindowItem>();
-            EnumWindows((hwnd, _) =>
+            if (!string.IsNullOrEmpty(scriptPreview.Text))
             {
-                if (!IsWindowVisible(hwnd) || hwnd == Handle) return true;
-                int length = GetWindowTextLength(hwnd);
-                if (length <= 0) return true;
-                var title = new StringBuilder(length + 1);
-                GetWindowText(hwnd, title, title.Capacity);
-                string name = title.ToString().Trim();
-                if (string.IsNullOrWhiteSpace(name)) return true;
-                GetWindowThreadProcessId(hwnd, out uint pid);
-                string process = "未知";
-                try { process = Process.GetProcessById((int)pid).ProcessName; } catch { }
-                if (pid == (uint)Environment.ProcessId) return true;
-                if (!GetWindowRect(hwnd, out RECT rect)) return true;
-                int w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
-                if (w <= 0 || h <= 0) return true;
-                found.Add(new WindowItem { Handle = hwnd, Title = name, ProcessName = process, X = rect.Left, Y = rect.Top, Width = w, Height = h });
-                return true;
-            }, IntPtr.Zero);
-
-            IntPtr selected = SelectedHandle();
-            currentWindows.Clear();
-            foreach (var item in found) currentWindows[item.Handle] = item;
-            windowList.BeginUpdate();
-            windowList.Items.Clear();
-            foreach (var item in found.OrderBy(x => x.Title))
-            {
-                var row = new ListViewItem(TrimTitle(item.Title));
-                row.SubItems.Add(item.ProcessName);
-                row.SubItems.Add(item.X.ToString()); row.SubItems.Add(item.Y.ToString());
-                row.SubItems.Add(item.Width.ToString()); row.SubItems.Add(item.Height.ToString());
-                row.SubItems.Add("0x" + item.Handle.ToInt64().ToString("X"));
-                row.Tag = item.Handle;
-                windowList.Items.Add(row);
-                if (item.Handle == selected) row.Selected = true;
+                Clipboard.SetText(scriptPreview.Text);
+                Log("话术已复制，可手动粘贴发送。");
             }
-            windowList.EndUpdate();
-            if (!quiet || found.Count == 0) status.Text = $"已抓取 {found.Count} 个真实窗口。坐标为窗口左上角的屏幕 X / Y。";
-            if (windowList.SelectedItems.Count > 0) LoadSelectedCoordinates();
-        }
-        finally { refreshing = false; }
-    }
+        };
+        var previewLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        previewLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        previewLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        previewLayout.Controls.Add(scriptPreview, 0, 0);
+        var copyRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+        copyRow.Controls.Add(copyButton);
+        previewLayout.Controls.Add(copyRow, 0, 1);
+        previewGroup.Controls.Add(previewLayout);
+        right.Controls.Add(scriptHeading, 0, 0);
+        right.Controls.Add(scriptList, 0, 1);
+        right.Controls.Add(previewGroup, 0, 2);
+        split.Panel2.Controls.Add(right);
 
-    private static string TrimTitle(string value) => value.Length > 70 ? value[..67] + "..." : value;
+        var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(8, 4, 8, 4) };
+        statusLabel.Dock = DockStyle.Top;
+        statusLabel.Height = 20;
+        statusLabel.Text = "就绪：点击“抓取窗口”，然后点击桌面上的聊天窗口。";
+        logLabel.Dock = DockStyle.Bottom;
+        logLabel.Height = 20;
+        logLabel.ForeColor = Color.DimGray;
+        logLabel.Text = "操作记录：尚无操作";
+        bottom.Controls.Add(statusLabel);
+        bottom.Controls.Add(logLabel);
 
-    private IntPtr SelectedHandle()
-    {
-        if (windowList.SelectedItems.Count == 0) return IntPtr.Zero;
-        return windowList.SelectedItems[0].Tag is IntPtr h ? h : IntPtr.Zero;
-    }
+        Controls.Add(split);
+        Controls.Add(bottom);
+        Controls.Add(toolbar);
 
-    private void LoadSelectedCoordinates()
-    {
-        IntPtr handle = SelectedHandle();
-        if (handle == IntPtr.Zero || !GetWindowRect(handle, out RECT r)) return;
-        xBox.Text = r.Left.ToString(); yBox.Text = r.Top.ToString();
-        widthBox.Text = (r.Right - r.Left).ToString(); heightBox.Text = (r.Bottom - r.Top).ToString();
-    }
-
-    private void ApplyCoordinates()
-    {
-        if (windowList.SelectedItems.Count == 0) { status.Text = "请先在左侧选择一个或多个真实窗口。"; return; }
-        if (!int.TryParse(xBox.Text, out int x) || !int.TryParse(yBox.Text, out int y) ||
-            !int.TryParse(widthBox.Text, out int w) || !int.TryParse(heightBox.Text, out int h) || w < 100 || h < 80)
-        { MessageBox.Show("请填写有效的 X、Y、宽度和高度（宽至少 100，高至少 80）。"); return; }
-        int moved = 0;
-        foreach (ListViewItem row in windowList.SelectedItems)
+        coordinateTimer.Interval = 700;
+        coordinateTimer.Tick += (_, _) => RefreshCoordinates();
+        coordinateTimer.Start();
+        frequencyTimer.Interval = 1000;
+        frequencyTimer.Tick += (_, _) => RefreshFrequencyReminders();
+        frequencyTimer.Start();
+        FormClosing += (_, _) =>
         {
-            if (row.Tag is not IntPtr hwnd || !IsWindow(hwnd)) continue;
-            if (SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)) moved++;
-        }
-        status.Text = $"已对 {moved} 个真实窗口应用位置和尺寸。";
-        ScanWindows(quiet: true);
+            if (capturePending) CancelCapture();
+            RestoreAllWindows();
+        };
     }
 
-    private void ActivateSelected()
+    private static Button MakeButton(string text, int width) => new()
     {
-        IntPtr hwnd = SelectedHandle();
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) { status.Text = "请先选择一个窗口。"; return; }
+        Text = text,
+        Width = width,
+        Height = 30,
+        Margin = new Padding(3)
+    };
+
+    private void BeginCapture()
+    {
+        if (capturePending) return;
+        capturePending = true;
+        Cursor = Cursors.Cross;
+        statusLabel.Text = "抓取模式：请将鼠标移到要抓取的聊天窗口上，单击一次。按 Esc 取消。";
+        Log("已进入抓取模式，等待鼠标选择目标窗口。");
+        mouseHookCallback = MouseHookHandler;
+        using Process process = Process.GetCurrentProcess();
+        using ProcessModule module = process.MainModule!;
+        mouseHook = SetWindowsHookEx(WH_MOUSE_LL, mouseHookCallback,
+            GetModuleHandle(module.ModuleName), 0);
+        if (mouseHook == IntPtr.Zero)
+        {
+            capturePending = false;
+            Cursor = Cursors.Default;
+            statusLabel.Text = "无法启动鼠标抓取钩子，请检查系统权限。";
+            Log("抓取失败：无法安装鼠标钩子。");
+            return;
+        }
+        KeyPreview = true;
+        KeyDown += CaptureEscapeKeyDown;
+    }
+
+    private void CaptureEscapeKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Escape && capturePending)
+        {
+            CancelCapture();
+            e.Handled = true;
+        }
+    }
+
+    private void CancelCapture()
+    {
+        capturePending = false;
+        Cursor = Cursors.Default;
+        if (mouseHook != IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
+        mouseHook = IntPtr.Zero;
+        KeyDown -= CaptureEscapeKeyDown;
+        statusLabel.Text = "已取消抓取。";
+        Log("用户取消了窗口抓取。");
+    }
+
+    private IntPtr MouseHookHandler(int code, IntPtr wParam, IntPtr lParam)
+    {
+        if (code >= 0 && wParam == (IntPtr)WM_LBUTTONDOWN && capturePending)
+        {
+            MSLLHOOKSTRUCT info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            BeginInvoke(new Action(() => CaptureAtPoint(info.pt.x, info.pt.y)));
+            CancelCapture();
+            return (IntPtr)1;
+        }
+        return CallNextHookEx(mouseHook, code, wParam, lParam);
+    }
+
+    private void CaptureAtPoint(int x, int y)
+    {
+        POINT point = new() { X = x, Y = y };
+        IntPtr hit = WindowFromPoint(point);
+        if (hit == IntPtr.Zero)
+        {
+            Log("没有识别到窗口，请重新抓取。");
+            return;
+        }
+        IntPtr target = GetAncestor(hit, GA_ROOT);
+        if (target == IntPtr.Zero) target = hit;
+        if (target == Handle || IsChild(Handle, target))
+        {
+            Log("你点击的是管理器自身，请重新点击外部聊天窗口。");
+            return;
+        }
+        if (captured.Any(c => c.Handle == target))
+        {
+            Log("这个窗口已经抓取过了。");
+            return;
+        }
+        if (!IsWindow(target) || !IsWindowVisible(target))
+        {
+            Log("目标不是可见的有效窗口，请重新抓取。");
+            return;
+        }
+        EmbedWindow(target);
+    }
+
+    private void EmbedWindow(IntPtr hwnd)
+    {
+        if (!GetWindowRect(hwnd, out RECT rect))
+        {
+            Log("无法读取目标窗口位置，抓取失败。");
+            return;
+        }
+        string title = ReadWindowTitle(hwnd);
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        string processName = "未知进程";
+        try { processName = Process.GetProcessById((int)pid).ProcessName; } catch { }
+
+        IntPtr originalParent = GetParent(hwnd);
+        IntPtr originalStyle = GetWindowLongPtr(hwnd, GWL_STYLE);
+        IntPtr originalExStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+        var card = new Panel
+        {
+            Width = 485,
+            Height = 355,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(6),
+            BackColor = SystemColors.Control
+        };
+        var header = new Panel { Dock = DockStyle.Top, Height = 62, Padding = new Padding(5) };
+        var titleLabel = new Label
+        {
+            Text = $"{title}  [{processName}]",
+            Dock = DockStyle.Top,
+            Height = 20,
+            AutoEllipsis = true,
+            Font = new Font(Font, FontStyle.Bold)
+        };
+        var coordinateLabel = new Label { Dock = DockStyle.Bottom, Height = 18, ForeColor = Color.DarkSlateBlue };
+        var xBox = new TextBox { Width = 58, Height = 23 };
+        var yBox = new TextBox { Width = 58, Height = 23 };
+        var applyButton = MakeButton("应用 XY", 76);
+        var frequencySeconds = new NumericUpDown { Minimum = 5, Maximum = 3600, Value = 30, Width = 66, Increment = 5 };
+        var countdownLabel = new Label { AutoSize = true, Padding = new Padding(2, 5, 0, 0), ForeColor = Color.DarkGreen, Text = "间隔提醒：未开始" };
+        var frequencyRow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 28, WrapContents = false };
+        frequencyRow.Controls.Add(new Label { Text = "操作间隔(秒)", AutoSize = true, Padding = new Padding(0, 5, 0, 0) });
+        frequencyRow.Controls.Add(frequencySeconds);
+        frequencyRow.Controls.Add(countdownLabel);
+        var coordinateRow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 28, WrapContents = false };
+        coordinateRow.Controls.Add(new Label { Text = "X", AutoSize = true, Padding = new Padding(0, 5, 0, 0) });
+        coordinateRow.Controls.Add(xBox);
+        coordinateRow.Controls.Add(new Label { Text = "Y", AutoSize = true, Padding = new Padding(0, 5, 0, 0) });
+        coordinateRow.Controls.Add(yBox);
+        coordinateRow.Controls.Add(applyButton);
+        header.Controls.Add(titleLabel);
+        header.Controls.Add(coordinateLabel);
+        header.Controls.Add(coordinateRow);
+        header.Controls.Add(frequencyRow);
+        header.Height = 90;
+        card.Height = 385;
+        var host = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black, BorderStyle = BorderStyle.FixedSingle };
+        card.Controls.Add(host);
+        card.Controls.Add(header);
+
+        var item = new CapturedWindow
+        {
+            Handle = hwnd,
+            OriginalParent = originalParent,
+            OriginalStyle = originalStyle,
+            OriginalExStyle = originalExStyle,
+            OriginalBounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom),
+            Title = title,
+            ProcessName = processName,
+            Card = card,
+            Host = host,
+            CoordinateLabel = coordinateLabel,
+            XBox = xBox,
+            YBox = yBox,
+            FrequencySeconds = frequencySeconds,
+            CountdownLabel = countdownLabel
+        };
+        applyButton.Click += (_, _) => ApplyXY(item);
+        card.Disposed += (_, _) => { };
+        windowArea.Controls.Add(card);
+        captured.Add(item);
+
+        long style = originalStyle.ToInt64();
+        style &= ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        style |= WS_CHILD;
+        SetWindowLongPtr(hwnd, GWL_STYLE, new IntPtr(style));
+        long exStyle = originalExStyle.ToInt64();
+        exStyle &= ~(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE);
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(exStyle));
+        Marshal.SetLastPInvokeError(0);
+        IntPtr previousParent = SetParent(hwnd, host.Handle);
+        int parentError = Marshal.GetLastWin32Error();
+        if (previousParent == IntPtr.Zero && parentError != 0)
+        {
+            SetWindowLongPtr(hwnd, GWL_STYLE, originalStyle);
+            SetWindowLongPtr(hwnd, GWL_EXSTYLE, originalExStyle);
+            windowArea.Controls.Remove(card);
+            card.Dispose();
+            MessageBox.Show($"Windows 未能将此软件窗口嵌入管理器。错误代码：{parentError}。该软件可能不支持嵌入。",
+                "抓取失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Log("窗口嵌入失败；目标软件可能不支持作为子窗口运行。");
+            return;
+        }
         ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-        status.Text = "已尝试激活所选真实窗口。";
+        ResizeEmbeddedWindow(item);
+        host.Resize += (_, _) => ResizeEmbeddedWindow(item);
+        host.HandleCreated += (_, _) => ResizeEmbeddedWindow(item);
+        xBox.Text = rect.Left.ToString();
+        yBox.Text = rect.Top.ToString();
+        RefreshCoordinates();
+        Log($"已将真实窗口抓取到管理器：{title}。如果目标软件不支持嵌入，可能显示异常，可点击“释放全部窗口”恢复。");
     }
 
-    private void ArrangeSelectedOrAll()
+    private void ResizeEmbeddedWindow(CapturedWindow item)
     {
-        var targets = windowList.SelectedItems.Count > 0
-            ? windowList.SelectedItems.Cast<ListViewItem>().Select(i => (IntPtr)i.Tag!).ToList()
-            : windowList.Items.Cast<ListViewItem>().Select(i => (IntPtr)i.Tag!).ToList();
-        targets = targets.Where(IsWindow).ToList();
-        if (targets.Count == 0) { status.Text = "没有可排列的窗口，请先扫描。"; return; }
-        Rectangle area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1200, 800);
-        int columns = (int)Math.Ceiling(Math.Sqrt(targets.Count));
-        int rows = (int)Math.Ceiling(targets.Count / (double)columns);
-        int cellW = Math.Max(240, area.Width / columns);
-        int cellH = Math.Max(180, area.Height / rows);
-        for (int i = 0; i < targets.Count; i++)
+        if (!IsWindow(item.Handle) || item.Host.IsDisposed || !item.Host.IsHandleCreated) return;
+        SetWindowPos(item.Handle, IntPtr.Zero, 0, 0,
+            Math.Max(100, item.Host.ClientSize.Width), Math.Max(80, item.Host.ClientSize.Height),
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    private void ApplyXY(CapturedWindow item)
+    {
+        if (!int.TryParse(item.XBox.Text, out int x) || !int.TryParse(item.YBox.Text, out int y))
         {
-            int col = i % columns, row = i / columns;
-            SetWindowPos(targets[i], IntPtr.Zero, area.Left + col * cellW, area.Top + row * cellH,
-                cellW, cellH, SWP_NOZORDER | SWP_NOACTIVATE);
+            MessageBox.Show("请输入有效的整数 X、Y 坐标。", "坐标错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
-        status.Text = $"已排列 {targets.Count} 个窗口。";
-        ScanWindows(quiet: true);
+        // 嵌入状态下，XY 表示窗口在管理器客户区内的位置；通常设为 0,0 以填满卡片。
+        SetWindowPos(item.Handle, IntPtr.Zero, x, y,
+            Math.Max(100, item.Host.ClientSize.Width - x), Math.Max(80, item.Host.ClientSize.Height - y),
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        Log($"已调整 {item.Title} 的嵌入坐标：X={x}, Y={y}。");
+    }
+
+    private void RefreshCoordinates()
+    {
+        foreach (CapturedWindow item in captured.ToArray())
+        {
+            if (!IsWindow(item.Handle))
+            {
+                item.CoordinateLabel.Text = "窗口已关闭";
+                continue;
+            }
+            if (GetWindowRect(item.Handle, out RECT r))
+            {
+                item.CoordinateLabel.Text = $"当前屏幕坐标：X={r.Left}, Y={r.Top}  |  尺寸：{r.Right - r.Left} × {r.Bottom - r.Top}";
+            }
+        }
+    }
+
+    private void StartWork()
+    {
+        if (captured.Count == 0)
+        {
+            Log("尚未抓取窗口，请先点击“抓取窗口”。");
+            return;
+        }
+        started = true;
+        paused = false;
+        foreach (CapturedWindow item in captured)
+        {
+            item.NextReminder = DateTime.Now.AddSeconds((double)item.FrequencySeconds.Value);
+            item.CountdownLabel.Text = "下一次提醒：" + item.NextReminder.ToString("HH:mm:ss");
+        }
+        statusLabel.Text = $"运行中：正在管理 {captured.Count} 个已抓取窗口。发送操作仍由你手动完成。";
+        Log("已开始多窗口管理。");
+    }
+
+    private void PauseWork()
+    {
+        if (!started) { Log("当前没有正在运行的任务。"); return; }
+        paused = true;
+        foreach (CapturedWindow item in captured) item.CountdownLabel.Text = "已暂停";
+        statusLabel.Text = "已暂停。抓取的窗口保持显示，不会自动发送消息。";
+        Log("已暂停管理任务。");
+    }
+
+    private void StopWork()
+    {
+        started = false;
+        paused = false;
+        foreach (CapturedWindow item in captured) item.CountdownLabel.Text = "已停止";
+        statusLabel.Text = "已停止管理任务。抓取的窗口仍保留在管理器内。";
+        Log("已停止管理任务；如需恢复桌面窗口，请点击“释放全部窗口”。");
+    }
+
+    private void RefreshFrequencyReminders()
+    {
+        if (!started || paused) return;
+        DateTime now = DateTime.Now;
+        foreach (CapturedWindow item in captured)
+        {
+            if (item.NextReminder == DateTime.MinValue) continue;
+            TimeSpan remaining = item.NextReminder - now;
+            if (remaining <= TimeSpan.Zero)
+            {
+                Log($"{item.Title}：已到人工操作提醒时间，请确认后再进行下一步。");
+                item.NextReminder = now.AddSeconds((double)item.FrequencySeconds.Value);
+            }
+            int seconds = Math.Max(0, (int)Math.Ceiling((item.NextReminder - now).TotalSeconds));
+            item.CountdownLabel.Text = $"下次提醒：{seconds}s";
+        }
+    }
+
+    private void DetachAll()
+    {
+        StopWork();
+        RestoreAllWindows();
+        windowArea.Controls.Clear();
+        captured.Clear();
+        statusLabel.Text = "已释放全部窗口，真实窗口已恢复到桌面。";
+        Log("已释放全部抓取窗口。");
+    }
+
+    private void RestoreAllWindows()
+    {
+        foreach (CapturedWindow item in captured.ToArray()) RestoreWindow(item);
+    }
+
+    private void RestoreWindow(CapturedWindow item)
+    {
+        if (!IsWindow(item.Handle)) return;
+        SetParent(item.Handle, item.OriginalParent);
+        SetWindowLongPtr(item.Handle, GWL_STYLE, item.OriginalStyle);
+        SetWindowLongPtr(item.Handle, GWL_EXSTYLE, item.OriginalExStyle);
+        SetWindowPos(item.Handle, IntPtr.Zero, item.OriginalBounds.Left, item.OriginalBounds.Top,
+            item.OriginalBounds.Width, item.OriginalBounds.Height, SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(item.Handle, SW_RESTORE);
     }
 
     private void ImportScripts()
     {
-        using var dialog = new OpenFileDialog { Filter = "TXT 文件 (*.txt)|*.txt", Multiselect = true, Title = "选择话术 TXT 文件" };
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "TXT 文件 (*.txt)|*.txt",
+            Multiselect = true,
+            Title = "选择话术 TXT 文件"
+        };
         if (dialog.ShowDialog() != DialogResult.OK) return;
         int added = 0;
         foreach (string file in dialog.FileNames)
         {
             string content = File.ReadAllText(file, Encoding.UTF8).Trim();
             if (string.IsNullOrWhiteSpace(content)) continue;
-            var blocks = content.Replace("\r\n", "\n").Split(new[] { "\n\n" }, StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
-            if (blocks.Count <= 1) blocks = content.Replace("\r\n", "\n").Split('\n').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
-            scripts.AddRange(blocks); added += blocks.Count;
+            var blocks = content.Replace("\r\n", "\n")
+                .Split(new[] { "\n\n" }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+            if (blocks.Count <= 1)
+                blocks = content.Replace("\r\n", "\n").Split('\n')
+                    .Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+            scripts.AddRange(blocks);
+            added += blocks.Count;
         }
         scriptList.Items.Clear();
         for (int i = 0; i < scripts.Count; i++) scriptList.Items.Add($"话术 {i + 1}");
-        status.Text = $"导入完成：新增 {added} 条，当前共 {scripts.Count} 条话术。";
+        Log($"TXT 导入完成：新增 {added} 条话术，共 {scripts.Count} 条。");
     }
 
-    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
-    private const uint SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010;
-    private const int SW_RESTORE = 9;
-    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int command);
-    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    private void Log(string message)
+    {
+        logLabel.Text = "操作记录：" + message;
+        if (!capturePending && !started) statusLabel.Text = message;
+    }
+
+    private static string ReadWindowTitle(IntPtr hwnd)
+    {
+        int length = GetWindowTextLength(hwnd);
+        if (length <= 0) return "未命名窗口";
+        var builder = new StringBuilder(length + 1);
+        GetWindowText(hwnd, builder, builder.Capacity);
+        string title = builder.ToString().Trim();
+        return string.IsNullOrWhiteSpace(title) ? "未命名窗口" : title;
+    }
+
+    private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc callback, IntPtr hMod, uint threadId);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr GetModuleHandle(string? moduleName);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
+    [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetParent(IntPtr child, IntPtr newParent);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)] private static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] private static extern IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr value);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
 }
-
-
