@@ -250,7 +250,7 @@ public sealed class MainForm : Form
         if (code >= 0 && wParam == (IntPtr)WM_LBUTTONDOWN && capturePending)
         {
             MSLLHOOKSTRUCT info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            BeginInvoke(new Action(() => CaptureAtPoint(info.pt.x, info.pt.y)));
+            BeginInvoke(new Action(() => CaptureAtPoint(info.pt.X, info.pt.Y)));
             CancelCapture();
             return (IntPtr)1;
         }
@@ -573,6 +573,7 @@ public sealed class MainForm : Form
     [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hwnd);
